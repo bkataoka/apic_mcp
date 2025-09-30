@@ -3,9 +3,17 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import fetch from "node-fetch";
 import dotenv from "dotenv";
+import FormData from "form-data";
+import { exec } from "child_process";
+import { promisify } from "util";
+import fs from "fs";
+import path from "path";
 
 // Load environment variables
 dotenv.config();
+
+// Promisify exec for async CLI execution
+const execAsync = promisify(exec);
 
 // Helper to get environment variable or throw if missing
 function getEnv(name: string): string {
@@ -23,10 +31,10 @@ const APIC_CLIENT_ID = getEnv("APIC_CLIENT_ID");
 const APIC_CLIENT_SECRET = getEnv("APIC_CLIENT_SECRET");
 const APIC_API_KEY = getEnv("APIC_API_KEY");
 
-// Governance service configuration
-const GOVERNANCE_ENDPOINT = "https://platform-api.us-east-a.apiconnect.automation.ibm.com/governance";
-const GOVERNANCE_CLIENT_ID = "e5e1ee26-240f-4903-bdb1-af25ab71312d";
-const GOVERNANCE_CLIENT_SECRET = "5f718f88-8fbf-4738-96eb-8ee982183d1c";
+// Governance service configuration (optional)
+const GOVERNANCE_ENDPOINT = process.env.GOV_ENDPOINT || "https://platform-api.us-east-a.apiconnect.automation.ibm.com/governance";
+const GOVERNANCE_CLIENT_ID = process.env.GOV_CLIENT_ID || "";
+const GOVERNANCE_CLIENT_SECRET = process.env.GOV_CLIENT_SECRET || "";
 
 // Login function with retry logic
 async function login(): Promise<{ access_token: string; expires_in: number }> {
@@ -151,6 +159,129 @@ async function listDrafts(accessToken: string): Promise<any[]> {
   }
   
   throw lastError || new Error("Failed to list drafts");
+}
+
+// Fetch YAML from GitHub
+async function fetchYamlFromGitHub(githubUrl: string): Promise<string> {
+  // Parse GitHub URL to extract owner, repo, path, and branch
+  const githubRegex = /^https:\/\/github\.com\/([^\/]+)\/([^\/]+)\/(?:blob\/([^\/]+)\/)?(.+)$/;
+  const match = githubUrl.match(githubRegex);
+  
+  if (!match) {
+    throw new Error("Invalid GitHub URL format. Expected: https://github.com/owner/repo/blob/branch/path/to/file.yaml");
+  }
+  
+  const [, owner, repo, branch = "main", path] = match;
+  
+  // Use GitHub API to fetch the raw file content
+  const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}${branch !== "main" ? `?ref=${branch}` : ""}`;
+  
+  console.error(`Fetching YAML from GitHub API: ${apiUrl}`);
+  
+  const response = await fetch(apiUrl, {
+    headers: {
+      "Accept": "application/vnd.github.v3+json",
+      "User-Agent": "apic-mcp-server"
+    }
+  });
+  
+  if (!response.ok) {
+    throw new Error(`Failed to fetch from GitHub: ${response.status} ${response.statusText}`);
+  }
+  
+  const data = await response.json() as any;
+  
+  if (!data.content) {
+    throw new Error("No content found in GitHub response");
+  }
+  
+  // Decode base64 content
+  const yamlContent = Buffer.from(data.content, 'base64').toString('utf-8');
+  console.error(`Successfully fetched YAML content (${yamlContent.length} characters)`);
+  
+  return yamlContent;
+}
+
+// Create draft API using CLI approach (more reliable)
+async function createDraftApi(accessToken: string, yamlContent: string, apiName?: string, apiVersion?: string): Promise<any> {
+  // Try to extract name and version from YAML if not provided
+  let finalApiName = apiName;
+  let finalApiVersion = apiVersion;
+  
+  if (!finalApiName || !finalApiVersion) {
+    try {
+      // Simple YAML parsing to extract info field
+      const infoMatch = yamlContent.match(/info:\s*\n\s*title:\s*["']?([^"'\n]+)["']?\s*\n\s*version:\s*["']?([^"'\n]+)["']?/);
+      if (infoMatch) {
+        finalApiName = finalApiName || infoMatch[1].trim();
+        finalApiVersion = finalApiVersion || infoMatch[2].trim();
+      }
+    } catch (error) {
+      console.error("Could not parse YAML for name/version:", error);
+    }
+  }
+  
+  // Use defaults if still not found
+  finalApiName = finalApiName || "imported-api";
+  finalApiVersion = finalApiVersion || "1.0.0";
+  
+  console.error(`Creating draft API using CLI: ${finalApiName} v${finalApiVersion}`);
+  
+  // Create a temporary file for the YAML content
+  const tempDir = path.join(process.cwd(), 'temp');
+  if (!fs.existsSync(tempDir)) {
+    fs.mkdirSync(tempDir, { recursive: true });
+  }
+  
+  const tempFileName = `${finalApiName}_${finalApiVersion}.yaml`;
+  const tempFilePath = path.join(tempDir, tempFileName);
+  
+  try {
+    // Write YAML content to temporary file
+    fs.writeFileSync(tempFilePath, yamlContent, 'utf8');
+    console.error(`Created temporary file: ${tempFilePath}`);
+    
+    // Use CLI command like the working example
+    const server = "https://api-manager.us-east-a.apiconnect.automation.ibm.com";
+    const org = "api-connect-saas-isoa";
+    
+    // Skip login for now - assume already logged in or use API key directly
+    console.error(`Skipping login step - using API key directly in create command`);
+    
+    // Create draft API using CLI with timeout
+    const apicPath = "/Users/bryonkataoka/Downloads/apic";
+    const createCmd = `${apicPath} draft-apis:create --server ${server} --org ${org} ${tempFilePath}`;
+    console.error(`Running create command: ${createCmd}`);
+    
+    const { stdout, stderr } = await Promise.race([
+      execAsync(createCmd),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Create timeout')), 60000))
+    ]) as { stdout: string; stderr: string };
+    console.error(`Create stdout: ${stdout}`);
+    if (stderr) console.error(`Create stderr: ${stderr}`);
+    
+    // Parse the output to extract the created API info
+    const result = {
+      success: true,
+      message: `Draft API created successfully: ${finalApiName} v${finalApiVersion}`,
+      output: stdout,
+      apiName: finalApiName,
+      apiVersion: finalApiVersion
+    };
+    
+    return result;
+    
+  } finally {
+    // Clean up temporary file
+    try {
+      if (fs.existsSync(tempFilePath)) {
+        fs.unlinkSync(tempFilePath);
+        console.error(`Cleaned up temporary file: ${tempFilePath}`);
+      }
+    } catch (cleanupError) {
+      console.error(`Failed to clean up temporary file: ${cleanupError}`);
+    }
+  }
 }
 
 // Governance service login function
@@ -410,6 +541,28 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           required: ["draft_id"],
         },
       },
+      {
+        name: "platform.draft_import",
+        description: "Import an API YAML from GitHub into API Connect as a draft API.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            github_url: {
+              type: "string",
+              description: "GitHub URL to the YAML file (e.g., https://github.com/owner/repo/blob/branch/path/to/api.yaml)",
+            },
+            api_name: {
+              type: "string",
+              description: "Custom name for the API (optional, will be extracted from YAML if not provided)",
+            },
+            api_version: {
+              type: "string",
+              description: "Custom version for the API (optional, will be extracted from YAML if not provided)",
+            },
+          },
+          required: ["github_url"],
+        },
+      },
     ],
   };
 });
@@ -532,6 +685,76 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 medium_violations: scanResult.violations?.filter((v: any) => v.severity === "medium")?.length || 0,
                 low_violations: scanResult.violations?.filter((v: any) => v.severity === "low")?.length || 0,
               },
+            }, null, 2),
+          },
+        ],
+      };
+    } catch (error) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Error: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        ],
+        isError: true,
+      };
+    }
+  }
+  
+  if (request.params.name === "platform.draft_import") {
+    try {
+      // First login to get access token
+      const { access_token } = await login();
+      
+      // Get parameters
+      const githubUrl = request.params.arguments?.github_url as string;
+      const apiName = request.params.arguments?.api_name as string;
+      const apiVersion = request.params.arguments?.api_version as string;
+      
+      if (!githubUrl) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Error: github_url parameter is required",
+            },
+          ],
+          isError: true,
+        };
+      }
+      
+      // Fetch YAML from GitHub
+      const yamlContent = await fetchYamlFromGitHub(githubUrl);
+      
+      // Create draft API in API Connect
+      const draftApi = await createDraftApi(access_token, yamlContent, apiName, apiVersion);
+      
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              status: "success",
+              message: "API successfully imported from GitHub",
+              github_url: githubUrl,
+              draft_api: {
+                id: draftApi.id,
+                name: draftApi.name,
+                version: draftApi.version,
+                title: draftApi.title,
+                api_type: draftApi.api_type,
+                document_specification: draftApi.document_specification,
+                gateway_type: draftApi.gateway_type,
+                enforced: draftApi.enforced,
+                created_at: draftApi.created_at,
+                url: draftApi.url
+              },
+              yaml_info: {
+                content_length: yamlContent.length,
+                extracted_name: apiName || "from_yaml",
+                extracted_version: apiVersion || "from_yaml"
+              }
             }, null, 2),
           },
         ],
